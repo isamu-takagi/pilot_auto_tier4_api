@@ -1,7 +1,7 @@
 # Pose Lane Candidates API (Draft)
 
 > Status: 検討中
-> Last updated: 2026-12-04
+> Last updated: 2026-12-09
 
 ## 背景
 
@@ -52,6 +52,7 @@ int64[] lanelet_ids            # 許容可能な lanelet の ID（順不同）
 
 - クライアントは、この API が配信する候補の中から始点レーンを 1 つ選び、それを **ルートの最初の segment の preferred_primitive** に置く。
   - AI planner は各 segment の preferred_primitive しか参照しないため、primitives（alternatives）に置くだけでは始点として認識されない。
+- **ルートには、路肩（subtype が `road_shoulder` の lanelet）を含めないこと。** 車両が路肩にいる場合も、始点レーンには候補（隣の車線）を使う。
 - **ルートには、始点レーン以外に、車両位置と重なる lanelet（2D、向きや高さは問わない）を含めないこと。**
 - **ルートの始点レーン以外の preferred lanelet が、車両位置の近くを通らないこと。**
   - diffusion_planner は、向きを見ずに、間引いた中心線の点との距離で始点を選ぶ。そのため、重なっていなくても近くを通る lanelet が始点として選ばれる可能性がある。
@@ -64,26 +65,36 @@ int64[] lanelet_ids            # 許容可能な lanelet の ID（順不同）
 
 ### 判定条件（初版）
 
-次の条件をすべて満たす lanelet を候補とする。rule-based 構成と AI planner 構成のどちらの判定よりも厳しい条件である（「判定基準」を参照）。
+車両位置にある lanelet の種類に応じて、次のように候補を決める。rule-based 構成と AI planner 構成のどちらの判定よりも厳しい条件である（「判定基準」を参照）。
+
+- 車線（subtype が `road` の lanelet）: 下表の条件をすべて満たす lanelet を候補とする。
+- 路肩（subtype が `road_shoulder` の lanelet）: 下表の条件をすべて満たす路肩について、その路肩と境界を共有する車線を候補とする（「路肩にいる場合」を参照）。
+- 両方に該当する場合は、それぞれの候補をまとめて配信する。
 
 - 閾値はパラメータとして手動で設定する（planning とは連動しない）。
 - 将来的には、planning から閾値や判定結果を取得する方法を検討する。
 
-| 条件                           | 初期値     | パラメータ名（仮）          |
-| ------------------------------ | ---------- | --------------------------- |
-| 車両位置が lanelet 内にある    | 距離 0 m   | `dist_threshold`            |
-| lanelet の向きと車両の向きの差 | 45° 以内   | `yaw_threshold`             |
-| lanelet 中心線からの距離       | 1.0 m 未満 | `centerline_dist_threshold` |
+| 条件                           | 初期値   | パラメータ名（仮） |
+| ------------------------------ | -------- | ------------------ |
+| 車両位置が lanelet 内にある    | 距離 0 m | `dist_threshold`   |
+| lanelet の向きと車両の向きの差 | 45° 以内 | `yaw_threshold`    |
+
+#### 路肩にいる場合
+
+- 路肩はルートに含められないため、路肩自身は候補にしない（「路肩の扱い」を参照）。
+- 代わりに、その路肩と境界を共有する車線（路肩の左右の境界と同じ linestring を境界に持つ `road` の lanelet）を候補とする。
+  - 向きの条件は、路肩の向きと車両の向きの差で判定する。
+- 路肩と境界を共有する車線がない場合（例: 路肩と車線の間に別の lanelet がある場合）は、その路肩からは候補を出さない。
 
 ## 確認事項
 
 以下は、クライアントの運用に依存するため、クライアントに判断・確認してもらいたい点。
 
-- Q1: 「利用上の制約」（始点レーンを preferred_primitive に置く、始点レーン以外の lanelet が車両位置と重ならず近くも通らない）を守れるか。
+- Q1: 「利用上の制約」（始点レーンを preferred_primitive に置く、ルートに路肩を含めない、始点レーン以外の lanelet が車両位置と重ならず近くも通らない）を守れるか。
   - 周回ルート、交差点内からの発進、立体交差、対向車線を通るルートを使う予定はあるか。
   - 守るのが難しい場合、作成したルートが走行開始できるかを検証する API（「走行開始前の現在レーン判定」の選択肢 2）が必要か。
 - Q2: 判定条件の厳しさは運用上問題ないか。
-  - 中心線から 1.0 m 以上ずれて停車している場合や、車両の向きが lanelet と 45° 以上ずれている場合は、候補が空になりルートを設定できない。
+  - 車両の向きが lanelet と 45° 以上ずれている場合は、候補が空になりルートを設定できない。
   - 候補が空のときに、クライアント側でどう扱うか（運転者に通知する、手動運転で位置を直す、など）。
 - Q3: 候補が複数ある場合に、順不同で付加情報のないリストから始点レーンを 1 つ選べるか。
   - 選ぶ基準がない、または API 側で順序や付加情報が必要な場合は教えてほしい。
@@ -131,8 +142,9 @@ behavior_path_planner (`planner_manager`)
 
 scenario_selector
 
+- 最初のシナリオ選択（`selectScenarioByPosition`）の `isInLane` は、路肩を含む地図上の全 lanelet を対象に、車両位置が 0.01 m 以内にあるかを判定する。lanelet 上（路肩を含む）にいれば LaneDriving になる。
 - `isAlongLane`: ルート内の lanelet に対し、距離 0.0 m、yaw 45° の制約で最近傍を探し、さらに中心線からの距離が 1.0 m 未満であることを判定する。
-- 結果は LaneDriving / Parking のシナリオ選択に影響する。
+  - 使われるのは Parking から LaneDriving に戻るとき（`isSwitchToLaneDriving`）だけであり、車線上からの発進には関係しない。
 
 #### AI planner 構成
 
@@ -180,12 +192,13 @@ operation_mode_transition_manager
 - 要求は「リストから選べば走行を開始できること」であり、planning の判定と完全に一致している必要はない。
 - そのため、planning 各モジュールの判定より厳しい判定とする。
   - 各モジュールの閾値が統一されていない問題も、全モジュールの条件を満たす厳しい判定にすることで吸収する。
-- 初版の条件は、車両位置を含む lanelet（距離 0 m）、かつ向きの差 45° 以内、かつ中心線からの距離 1.0 m 未満とする。
-  - rule-based 構成の scenario_selector の `isAlongLane` と、behavior_path_planner の制約（3.0 m / 60°）の両方を満たす。
+- 初版の条件は、車両位置を含む lanelet（距離 0 m）、かつ向きの差 45° 以内とする。
+  - rule-based 構成の behavior_path_planner の制約（3.0 m / 60°）を満たす。
+  - 中心線からの距離は条件にしない。scenario_selector の `isAlongLane`（中心線から 1.0 m 未満）は Parking から LaneDriving に戻るときだけ使われ、車線上からの発進には関係しない。中心線からずれた位置からの発進は、start_planner が車線からの pull-out として扱う（「路肩の扱い」を参照）。
   - AI planner 構成の ml_planner（60°）と safety_planner（6.0 m / 90°）の制約も満たす。
   - diffusion_planner は向きも距離の上限も見ないため、条件の厳しさでは対応できない。ルートの形で対応する（「利用上の制約」を参照）。
 - 厳しくしすぎると、実際には走行できる状況でも候補が空になり、ルートを設定できなくなる（可用性とのトレードオフ）。
-  - 例: 中心線から 1.0 m 以上ずれて停車している場合（「クライアントへの確認事項」Q2）。
+  - 例: 車両の向きが lanelet と 45° 以上ずれている場合（「確認事項」Q2）。
 - 判定ロジックと閾値の一元化
   - API 側で判定を再実装すると、planning のパラメータやロジックが変わったときに乖離する。
   - 初版は閾値をパラメータとして手動で設定する。planning と同じ関数・パラメータを使う構成（パラメータの共有方法、実装場所）は将来検討する。
@@ -250,6 +263,81 @@ B が現在レーンになったときの結果は、構成によって異なる
 
 → 当面は 1 とし、「利用上の制約」に明記する。2 や 4 は、クライアントの回答（「クライアントへの確認事項」Q1）に応じて検討する。
 
+### 路肩の扱い
+
+Autoware は、車両が路肩（subtype が `road_shoulder` の lanelet）にいても発進できる。一方、ルートには路肩を含めない。そのため、車両位置を含む `road` の lanelet だけを候補にすると、路肩にいるときに候補が空になる。路肩から発進する運用があるため、路肩にいる場合は隣の車線を候補とする（「判定条件」の「路肩にいる場合」を参照）。
+
+#### rule-based 構成の動作（調査結果）
+
+ルートと路肩の関係
+
+- ルート探索に使う routing graph には、路肩が含まれない。
+  - routing graph は `AutowareVehicle`（Lanelet2 の German vehicle の交通ルールを継承し、area の扱いだけを変えたもの）で作られる（`autoware_lanelet2_extension/lib/autoware_traffic_rules.cpp`）。このルールは `road_shoulder` を通行可能な subtype として扱わないため、路肩を通るルートは探索されない。
+- 地点指定でルートを作る場合、始点は `road` の lanelet に寄せられる（`RouteHandler::getStartRoadLaneletsForCheckpoint`）。
+  - 車両位置を含む `road` の lanelet を探し、なければ 20 m 以内で最も近い `road` の lanelet を使う。コード中のコメントでも、始点が路肩にある場合を想定している。
+  - さらに、向きの差が 90° 以内の lanelet だけを始点に使う（`planLaneletPathBetweenResolvedEndpoints`）。
+- segments を指定する `set_route` では、mission_planner は lanelet の subtype を検証しない（segments をそのまま使う）。路肩を含めても設定は成功するが、後段のモジュールはルートに路肩が含まれることを想定していない。
+- ゴールは例外で、路肩上のゴールが許される（`DefaultPlanner::is_goal_valid`）。ただし、ルートの segments は `road` の lanelet だけで構成し、路肩への幅寄せは goal_planner が行う。
+
+behavior_path_planner の動作
+
+- 現在レーン: `resetCurrentRouteLanelet` は、ルート内の lanelet から 2D のポリゴン距離が最も近いものを選ぶ（距離の上限なし）。路肩にいる場合は、通常は路肩と境界を共有する隣の `road` の lanelet が選ばれる。
+- ルート外の判定: `isEgoOutOfRoute` は、車両位置が路肩内にあればルート外とみなさない。そのため、路肩にいても処理は止まらない。
+- start_planner は、次の条件をすべて満たすと実行を要求する（`isExecutionRequested`）。
+  - 現在レーンの中心線から 0.5 m 以上離れている（`th_distance_to_middle_of_the_road`）。
+  - 停車している。
+  - ルートの `start_pose` から 1.0 m 以内にいる（`th_arrived_distance`）。
+  - ゴールに到着していない。
+- start_planner の経路生成（`start_planner_utils::getPullOutLanes`）:
+  - ルートの `start_pose` から車幅の半分以内に路肩がある場合は、その路肩の lanelet 列から pull-out する。路肩がない場合は、車線（現在レーン）から pull-out する。
+  - 合流先は現在レーンから作る lanelet 列であり、走行可能領域には路肩も加える（`generateDrivableLanesWithShoulderLanes`）。
+- ルートの `start_pose` は、`set_route` を呼んだ時点の自己位置である（mission_planner の `create_lanelet_route`）。start_planner はこれを基準にするため、ルートは発進する位置に停車した状態で設定する必要がある。
+
+scenario_selector の動作
+
+- 最初のシナリオ選択の `isInLane` は路肩を含む全 lanelet を対象にするため、路肩にいれば LaneDriving になる（「Planning の現在レーン判定」を参照）。
+
+#### AI planner 構成の動作（調査結果）
+
+mission_planner の動作は rule-based 構成と同じであり、ルートに路肩は含まれない。
+
+diffusion_planner / ml_planner
+
+- 地図の入力には路肩も含まれる（`ACCEPTABLE_LANE_SUBTYPES` に `road_shoulder` がある）。モデルは路肩を周辺の地図情報として認識できる。
+- 始点の選び方は路肩でも変わらない。ルート全体の preferred_primitive から、車両位置に最も近いものを毎周期選び直す（「Planning の現在レーン判定」を参照）。
+  - ルートには路肩が含まれないため、路肩にいる場合は、通常は隣の車線が始点として選ばれる。
+  - ml_planner は 2D のポリゴン距離を使う。隣の車線までの距離は、路肩と車線の共有境界までの距離になる。
+  - diffusion_planner は、中心線を間引いた点との距離を使う。隣の車線の点までの距離は、車線内にいる場合より大きくなる（路肩内の横位置 + 車線幅の半分程度 + 点の間隔による誤差）。そのため、ルートの後半にある別の preferred lanelet が近くを通る場合は、取り違えが起きやすくなる（「走行開始前の現在レーン判定」を参照）。
+- 車両が路肩やルート外にいることを理由に、経路生成を止める処理はない。
+
+safety_planner
+
+- 路肩からの発進を想定した実装になっている。
+  - 現在レーンは、ルート受信時に全 primitives から 2D のポリゴン距離が最も近い lanelet を選ぶ。路肩にいる場合は隣の車線が選ばれる。
+  - 以降の追従（`track_current_lanelet`）は、車両が現在レーンの外にいても、距離 6.0 m・向き 90° の制約で現在レーンを保つ。
+  - MPPI planner は、中心線からの横ずれが 5.0 m までの経路を受け付ける（`boundary_threshold_m`。パラメータのコメントに「the ego may start this far off the centerline (a shoulder)」とある）。
+  - ゴール付近の経路は、ルート内の lanelet または路肩の中にあることを確認する（`is_inside_route_or_shoulder_lane`）。
+- closed loop テストに、路肩から発進するシナリオがある（`test_data/scenarios/road_shoulder_start_route.yaml`）。
+  - 始点は路肩（lanelet 48）上にあり、ルートはその路肩と境界を共有する車線（lanelet 1124）から始まる。期待値はゴール到達である。
+  - つまり、本 API の「路肩と境界を共有する車線を始点にする」ルートと同じ形であり、この形のルートで発進できることがテストされている。
+
+trajectory_modifier / trajectory_selector / operation_mode_transition_manager
+
+- 路肩に関する特別な処理はない。現在レーンの判定やルート上にあるかの確認もしない（「Planning の現在レーン判定」を参照）。
+
+#### API の方針
+
+- 車両が路肩内にいる場合は、その路肩と境界を共有する `road` の lanelet を候補とする。
+  - `RouteHandler::getLeftLanelet` / `getRightLanelet` は、路肩を渡すと境界を共有する `road` の lanelet を返す。実装ではこれを利用できる。
+  - behavior_path_planner の現在レーン（ルート内でポリゴン距離が最も近い lanelet）とも一致しやすい。
+  - 向きの条件は、路肩の向きと車両の向きの差で判定する。ルート探索の条件（90°）より厳しい 45° とする。
+- 路肩は候補に含めない。「利用上の制約」に「ルートには路肩を含めない」ことを明記する。
+- 路肩と境界を共有する車線がない場合（例: 路肩と車線の間に別の lanelet がある場合）は、初版では候補を出さない。必要になったら拡張を検討する。
+- AI planner 構成でも、この方針で発進できる。
+  - safety_planner は、路肩上の始点と隣の車線から始まるルートの組み合わせを closed loop テストで確認している。
+  - ml_planner と diffusion_planner も、ルートに路肩が含まれないため、通常は隣の車線を始点として選ぶ。
+  - ただし diffusion_planner は、路肩にいると始点の車線の点までの距離が大きくなる。「利用上の制約」（始点レーン以外の preferred lanelet が車両位置の近くを通らないこと）は、路肩から発進する場合に特に注意が必要である。
+
 ### その他の方針
 
 - 基準位置
@@ -262,6 +350,8 @@ B が現在レーンになったときの結果は、構成によって異なる
   - 初版では全候補を順不同で配信する。順序付けや付加情報は将来の拡張とする。
 - 該当なしの場合
   - 車線外や駐車場（parking シナリオ）にいる場合などは、空リストを配信する。
+- 路肩にいる場合
+  - 路肩と境界を共有する車線を候補として配信する（「判定条件」の「路肩にいる場合」を参照）。
 - 必要な情報が揃っていない場合
   - 自己位置推定の未初期化や地図の未受信など、計算に必要な情報が揃っていない場合は配信しない。
 - 自己位置推定の精度、取得タイミング
@@ -274,3 +364,4 @@ B が現在レーンになったときの結果は、構成によって異なる
 | 2026-11-27 | 初版発行                                                                                                                                          |
 | 2026-11-27 | AI planner 構成の調査結果を反映。API は rule-based 構成と AI planner 構成の両方を対象とする（R3）。R2 と利用上の制約を更新。                      |
 | 2026-12-04 | ヒアリング結果（Q4: 自己位置固定、位置指定の拡張は不要）を受けて、API を Service から Topic に変更。 判定できない場合の扱いを確認事項 Q6 に追加。 |
+| 2026-12-09 | 判定条件から中心線からの距離を削除。路肩にいる場合は、境界を共有する車線を候補とする仕様に変更。路肩に関する調査結果を設計資料に追記。            |
