@@ -2,7 +2,7 @@
 
 ## Classification
 
-- Behavior: Topic
+- Behavior: Topic (1.0 Hz)
 - DataType: tier4_external_api_msgs/msg/PoseLaneCandidates
 
 ## Description
@@ -13,20 +13,27 @@
 ## Requirement
 
 - 自己位置を基準として、現在レーンとして許容可能なレーンの候補をすべて取得できること。
-- 取得した候補の中から始点レーンを選んでルートを設定した場合、planning がそのレーンを現在レーンとして認識すること（[Constraints](#constraints) と [Route Constraints](#route-constraints) を満たす場合に限る）。
+- 取得した候補の中から始点レーンを選んでルートを設定した場合、planning がそのレーンを現在レーンとして認識すること。
 - rule-based の planner（behavior_path_planner）と AI ベースの planner（diffusion_planner / ml_planner）のどちらの構成でも、上記を満たすこと。
+
+## Preconditions
+
+- 候補を受信してからルートを設定するまでの間に、車両が移動しないこと。
+- 後述する [Constraints](#constraints) と [Route Constraints](#route-constraints) を満たすこと。
 
 ## Interface
 
 ```txt
 builtin_interfaces/Time stamp
-int64[] lanelet_ids
+bool available
+int64[] ids
 ```
 
-| Name        | Type                      | Description                                        |
-| ----------- | ------------------------- | -------------------------------------------------- |
-| stamp       | `builtin_interfaces/Time` | 判定に使った自己位置の時刻。                       |
-| lanelet_ids | `int64[]`                 | 現在レーンとして許容可能な lanelet の ID。順不同。 |
+| Name      | Type                      | Description                                                                         |
+| --------- | ------------------------- | ----------------------------------------------------------------------------------- |
+| stamp     | `builtin_interfaces/Time` | 判定に使った自己位置の時刻。`available` が false のときは配信時刻。                 |
+| available | `bool`                    | 判定できた場合は true。計算に必要な情報が揃っておらず判定できない場合は false。     |
+| ids       | `int64[]`                 | 現在レーンとして許容可能な lanelet の ID。順不同。`available` が false のときは空。 |
 
 ## Behavior
 
@@ -45,16 +52,16 @@ int64[] lanelet_ids
 | lanelet の高さと車両の高さの差 | 1.5 m 以内 |
 
 - lanelet の高さは、車両位置での lanelet の左右の境界の z を補間して求める。
-- 閾値と配信周期はパラメータで設定する。
+- 閾値と配信周期はパラメータで設定する（配信周期の初期値は 1.0 Hz）。
 - 候補の順序に意味はなく、優先度などの付加情報も配信しない。
 
 配信内容は次のとおり。
 
-| 状況                                                         | 配信   | lanelet_ids |
-| ------------------------------------------------------------ | ------ | ----------- |
-| 候補あり                                                     | する   | 候補の ID   |
-| 候補なし                                                     | する   | 空          |
-| 自己位置の未初期化、地図の未受信など、計算に必要な情報がない | しない | -           |
+| 状況                                                         | available | ids       |
+| ------------------------------------------------------------ | --------- | --------- |
+| 候補あり                                                     | true      | 候補の ID |
+| 候補なし                                                     | true      | 空        |
+| 自己位置の未初期化、地図の未受信など、計算に必要な情報がない | false     | 空        |
 
 ## Constraints
 
@@ -64,8 +71,8 @@ int64[] lanelet_ids
 - ルートは、[Route Constraints](#route-constraints) を満たすように作成すること。
   - 満たさない場合、候補から選んだ始点レーンを置いても、planning が始点レーン以外を現在レーンとして選ぶ可能性がある。
   - この API は、この制約が満たされているかどうかを検証しない。
-- 自己位置推定の精度はこの API では考慮しない。自己位置推定が安定していることは、クライアントが確認すること。
-- 候補は `stamp` の時点の自己位置で判定したものである。`stamp` が古い候補を使わないこと、および候補を受信してからルートを設定するまでの間に車両が動かないようにすることは、クライアントの責務とする。
+- `available` が false であるか、`stamp` が想定周期から大きく遅れた場合は、候補を使わないこと。
+  - 遅れの許容値は通信環境に依存するため、クライアントが決める。
 
 ## Route Constraints
 
@@ -80,4 +87,3 @@ int64[] lanelet_ids
   - 周回ルート、交差点内からの発進、立体交差、対向車線を通るルートでは特に注意すること。
 - ルートには、路肩（subtype が `road_shoulder` の lanelet）を含めないこと。
   - 路肩を含めてもルートの設定は成功するが、planning はルートに路肩が含まれることを想定していない。
-- pose_lane_candidates は、上記の制約が満たされているかどうかを検証しない。
